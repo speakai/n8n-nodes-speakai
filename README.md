@@ -28,14 +28,17 @@ Both nodes use the **Speak AI API** credential:
 
 ### Speak AI
 
-An action node with four operations:
+An action node with five operations:
 
 | Operation | What it does |
 | --- | --- |
-| Upload File to Transcribe & Analyze | Send an audio or video URL for transcription and analysis. |
+| Upload File to Transcribe & Analyze | Send a public audio or video URL for transcription and analysis. |
 | Upload Text Note to Analyze | Send raw text for analysis. |
 | Run AI Chat | Ask a question against a folder or a set of media. |
-| Find Media by ID | Look up a single media item and its insights. |
+| Find Media by ID | Look up a processed audio or video item and its insights. |
+| Get Media Status | Check whether an upload or text note has finished processing. |
+
+Optional values (description, folder, language, media scope) are under **Additional Fields**.
 
 ### Speak AI Trigger
 
@@ -48,8 +51,17 @@ A webhook trigger node. Pick one event; the node registers a webhook with Speak 
 | New Sentiment Analysis | Sentiment analysis is ready |
 | New AI Chat Response | An AI Chat response is ready |
 | New Recording Captured | A recorder submission is received |
+| New Text Note Analyzed | A text note finishes analysis |
 
 Each emitted item carries a stable `id`, so repeated deliveries and re-analysis are not deduplicated away.
+
+Speak AI only delivers webhooks to public internet addresses. On a self-hosted n8n, set `WEBHOOK_URL` to a public URL so the trigger receives events.
+
+## Example workflow
+
+1. **Speak AI Trigger** with the event **New Automated Transcription**.
+2. **Speak AI** with **Run AI Chat**: Folder ID from the trigger output (`folderId`), Prompt `Summarize the key action items`.
+3. Send the answer to Slack, email or a spreadsheet.
 
 ## Resources
 

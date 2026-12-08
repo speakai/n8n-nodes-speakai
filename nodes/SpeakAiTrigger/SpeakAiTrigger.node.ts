@@ -5,10 +5,12 @@ import {
 	INodeTypeDescription,
 	IWebhookFunctions,
 	IWebhookResponseData,
+	JsonObject,
+	NodeApiError,
 	NodeConnectionTypes,
 } from 'n8n-workflow';
 
-const SOURCE = 'n8n';
+import { SOURCE, assertSpeakAiSuccess, normalizeBaseUrl } from '../shared/SpeakAiTransport';
 
 const EVENT_TO_WEBHOOK_EVENTS: Record<string, string[]> = {
 	transcript: ['media.analyzed', 'media.reanalyzed'],
@@ -16,12 +18,8 @@ const EVENT_TO_WEBHOOK_EVENTS: Record<string, string[]> = {
 	sentiment: ['media.analyzed', 'media.reanalyzed'],
 	magicPrompt: ['chat.status'],
 	recording: ['embed_recorder.recording_received'],
+	textAnalyzed: ['text.analyzed'],
 };
-
-function normalizeBaseUrl(serverUrl: unknown): string {
-	const url = (serverUrl as string) || 'https://api.speakai.co';
-	return url.replace(/\/+$/, '');
-}
 
 function firstOfArray(value: unknown): IDataObject | undefined {
 	if (Array.isArray(value) && value.length > 0) {
@@ -38,11 +36,11 @@ export class SpeakAiTrigger implements INodeType {
 		group: ['trigger'],
 		version: 1,
 		subtitle: '={{$parameter["event"]}}',
-		description: 'Starts a workflow when Speak AI produces new insights, captions, AI Chat responses, or recordings',
+		description:
+			'Starts a workflow when Speak AI produces new insights, captions, AI Chat responses, recordings, or analyzed text notes',
 		defaults: {
 			name: 'Speak AI Trigger',
 		},
-		usableAsTool: true,
 		inputs: [],
 		outputs: [NodeConnectionTypes.Main],
 		credentials: [
@@ -91,6 +89,11 @@ export class SpeakAiTrigger implements INodeType {
 						value: 'sentiment',
 						description: 'Fires when a media item is analyzed or reanalyzed, hydrated with its sentiment',
 					},
+					{
+						name: 'New Text Note Analyzed',
+						value: 'textAnalyzed',
+						description: 'Fires when a text note finishes analysis, hydrated with its text and insights',
+					},
 				],
 				default: 'transcript',
 			},
@@ -109,6 +112,7 @@ export class SpeakAiTrigger implements INodeType {
 					},
 				],
 				default: 'srt',
+				required: true,
 				displayOptions: {
 					show: {
 						event: ['captions'],
@@ -123,7 +127,26 @@ export class SpeakAiTrigger implements INodeType {
 		default: {
 			async checkExists(this: IHookFunctions): Promise<boolean> {
 				const webhookData = this.getWorkflowStaticData('node');
-				return typeof webhookData.webhookId === 'string' && webhookData.webhookId.length > 0;
+				const webhookId = webhookData.webhookId;
+				if (typeof webhookId !== 'string' || webhookId.length === 0) {
+					return false;
+				}
+
+				// The webhook may have been deleted in Speak AI since it was registered. Speak AI answers a
+				// missing webhook with { status: 'failed' }, so register a new one in that case.
+				const credentials = await this.getCredentials('speakAiApi');
+				const baseUrl = normalizeBaseUrl(credentials.serverUrl);
+				const response = (await this.helpers.httpRequestWithAuthentication.call(this, 'speakAiApi', {
+					method: 'GET',
+					url: `${baseUrl}/v1/webhook/${encodeURIComponent(webhookId)}`,
+					qs: { pageSize: 1 },
+					json: true,
+				})) as IDataObject;
+				if (response?.status === 'failed') {
+					delete webhookData.webhookId;
+					return false;
+				}
+				return true;
 			},
 
 			async create(this: IHookFunctions): Promise<boolean> {
@@ -150,12 +173,18 @@ export class SpeakAiTrigger implements INodeType {
 					},
 				);
 
+				assertSpeakAiSuccess(this.getNode(), response);
+
 				const webhookId = (response as IDataObject)?.data
 					? ((response as IDataObject).data as IDataObject).webhookId
 					: undefined;
 
 				if (!webhookId) {
-					return false;
+					throw new NodeApiError(this.getNode(), (response ?? {}) as JsonObject, {
+						message: 'Speak AI did not return a webhook ID',
+						description:
+							'Check that the API key belongs to a member who can manage API keys and webhooks, then activate the workflow again.',
+					});
 				}
 
 				const webhookData = this.getWorkflowStaticData('node');
@@ -175,12 +204,18 @@ export class SpeakAiTrigger implements INodeType {
 				const baseUrl = normalizeBaseUrl(credentials.serverUrl);
 
 				try {
+					// A webhook that is already gone answers { status: 'failed' } with HTTP 200; that still
+					// counts as removed, so only transport and auth errors land in the catch below.
 					await this.helpers.httpRequestWithAuthentication.call(this, 'speakAiApi', {
 						method: 'DELETE',
-						url: `${baseUrl}/v1/webhook/${webhookId}`,
+						url: `${baseUrl}/v1/webhook/${encodeURIComponent(webhookId)}`,
 						json: true,
 					});
-				} catch {
+				} catch (error) {
+					this.logger.warn(
+						`Speak AI Trigger: could not delete webhook ${webhookId}. Delete it from your Speak AI webhooks if it keeps firing.`,
+						{ error: (error as Error).message },
+					);
 					return false;
 				}
 
@@ -232,6 +267,9 @@ export class SpeakAiTrigger implements INodeType {
 				fileType,
 			});
 			hydrated = firstOfArray(result);
+		} else if (event === 'textAnalyzed' && mediaId) {
+			const result = (await doGet(`/v1/text/insight/${encodeURIComponent(mediaId)}`, {})) as IDataObject;
+			hydrated = result?.status === 'success' ? (result.data as IDataObject) : undefined;
 		} else if (event === 'recording' && mediaId) {
 			const result = await doGet('/v1/apps/insights', {
 				uploadType: 'recorder',
